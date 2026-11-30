@@ -11,18 +11,25 @@ import { startReplayServer } from '../src/replay.js';
 import { readTrace } from '../src/trace.js';
 
 async function fixture(){const root=await fs.mkdtemp(path.join(os.tmpdir(),'streamscope-serve-'));const upstream=http.createServer((req,res)=>{res.writeHead(200,{'content-type':'text/event-stream'});res.end(`data: ${JSON.stringify({choices:[{delta:{content:req.url}}]})}\n\ndata: [DONE]\n\n`);});upstream.listen(0,'127.0.0.1');await once(upstream,'listening');const addr=upstream.address();if(!addr||typeof addr==='string')throw new Error('port');return{root,target:`http://127.0.0.1:${addr.port}`,done:async()=>{upstream.closeAllConnections();await new Promise<void>(r=>upstream.close(()=>r()));await fs.rm(root,{recursive:true,force:true});}};}
-async function sessions(root:string){for(let i=0;i<100;i++){const dirs=(await fs.readdir(root)).filter(n=>!n.startsWith('.'));if(dirs.length)return dirs;await new Promise(r=>setTimeout(r,10));}throw new Error('no session');}
+const dirs=async(root:string)=>(await fs.readdir(root)).filter(n=>!n.startsWith('.'));
+async function sessions(root:string){for(let i=0;i<100;i++){const names=await dirs(root);if(names.length)return names;await new Promise(r=>setTimeout(r,10));}throw new Error('no session');}
+/** Poll until a condition holds; a fixed sleep races the recorder's async finalize. */
+async function waitFor<T>(what:string,read:()=>Promise<T>,ready:(value:T)=>boolean,timeoutMs=5000):Promise<T>{let last:T|undefined;const deadline=Date.now()+timeoutMs;for(;;){last=await read();if(ready(last))return last;if(Date.now()>deadline)throw new Error(`timed out after ${timeoutMs}ms waiting for ${what}: ${JSON.stringify(last).slice(0,200)}`);await new Promise(r=>setTimeout(r,10));}}
 test('serve records, lists, switches and replays two sessions without restarting',async()=>{
  const f=await fixture();const h=await startServe({target:f.target,outDir:f.root,port:0,panelPort:0,speed:0});
  try{
   expect(await (await fetch(h.url)).text()).toContain('No sessions yet');
   expect((await fetch(new URL('/',h.url))).status).toBe(404);
+  // The proxy's response can finish before the recorder has rewritten events.jsonl
+  // and cleared .recording, so a session is only servable once it settles. Waiting on
+  // the panel itself (not on a sleep or on the directory count) makes this deterministic.
+  const panel=async(id:string)=>waitFor(`panel for ${id}`,async()=>{const r=await fetch(h.url+'sessions/'+encodeURIComponent(id));return{status:r.status,body:await r.text()};},v=>v.status===200&&v.body.includes('← Sessions'));
   await (await fetch(h.proxyUrl+'/first')).text();const first=(await sessions(f.root))[0]!;
-  await new Promise(r=>setTimeout(r,20));await (await fetch(h.proxyUrl+'/second')).text();
-  for(let i=0;i<100&&(await fs.readdir(f.root)).length<3;i++)await new Promise(r=>setTimeout(r,10));
-  const ids=(await fs.readdir(f.root)).filter(n=>!n.startsWith('.'));expect(ids).toHaveLength(2);
+  await panel(first);
+  await (await fetch(h.proxyUrl+'/second')).text();
+  const ids=await waitFor('two recorded sessions',()=>dirs(f.root),names=>names.length>=2);expect(ids).toHaveLength(2);
   const list=await (await fetch(h.url)).text();for(const id of ids)expect(list).toContain(encodeURIComponent(id));
-  for(const id of ids){const panel=await(await fetch(h.url+'sessions/'+encodeURIComponent(id))).text();expect(panel).toContain('← Sessions');const trace=await readTrace(path.join(f.root,id));expect(await(await fetch(h.url+'sessions/'+encodeURIComponent(id)+'/stream')).text()).toBe(trace.frames.map(x=>x.raw).join(''));expect(((await(await fetch(h.url+'sessions/'+encodeURIComponent(id)+'/trace.json')).json()) as {frames:unknown[]}).frames).toHaveLength(trace.frames.length);}
+  for(const id of ids){const {body:panelHtml}=await panel(id);expect(panelHtml).toContain('← Sessions');const trace=await readTrace(path.join(f.root,id));expect(await(await fetch(h.url+'sessions/'+encodeURIComponent(id)+'/stream')).text()).toBe(trace.frames.map(x=>x.raw).join(''));expect(((await(await fetch(h.url+'sessions/'+encodeURIComponent(id)+'/trace.json')).json()) as {frames:unknown[]}).frames).toHaveLength(trace.frames.length);}
   expect(first).toBeTruthy();
   await expect(startServe({target:f.target,outDir:f.root,port:0,panelPort:0})).rejects.toThrow(/already in use/);
   await fs.mkdir(path.join(f.root,'bad'));await fs.writeFile(path.join(f.root,'bad','events.jsonl'),'not json');
